@@ -110,6 +110,37 @@ def _hue_sat_to_rgb(hue: float, sat: float) -> list[int]:
     return [round(r * 255), round(g * 255), round(b * 255)]
 
 
+def _number(raw: Any) -> float:
+    """A temperature from the app or voice: a number, or text with one in it ("70 degrees")."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    m = re.search(r"-?\d+(?:\.\d+)?", str(raw or ""))
+    if not m:
+        raise _ControlError(f"I need a number for the temperature, not '{raw}'")
+    return float(m.group())
+
+
+def _int(v: Any) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _c_span_in_f(span_c: float) -> float:
+    return span_c * 9.0 / 5.0
+
+
+def _refused(status: Any) -> str:
+    """The writes an accessory refused, from put_characteristics' {(aid, iid): {status,
+    description}} map (aiohomekit reports refusals there instead of raising)."""
+    if not isinstance(status, dict):
+        return ""
+    bad = [str(v.get("description") or v.get("status")) for v in status.values()
+           if isinstance(v, dict) and _int(v.get("status")) not in (0, None)]
+    return "; ".join(bad)
+
+
 class _ControlError(Exception):
     """User-facing control validation error (mapped to DeviceControlResult.error)."""
 
@@ -251,8 +282,21 @@ class HomekitProtocol(IJarvisDeviceProtocol):
                 error="Not paired yet. Tap Pair and enter the HomeKit setup code first.",
             )
 
+        detected = {"domain": domain}
+
+        def build(accessories: list[dict[str, Any]]) -> list[tuple[int, int, Any]] | None:
+            # The device's stored domain can be wrong (e.g. the accessory was
+            # mis-categorized at discovery). Trust the actual services: re-detect when
+            # the stored domain isn't present on the paired accessory.
+            d = detected["domain"]
+            if not d or ch.find_primary_service(accessories, d)[1] is None:
+                d = detected["domain"] = ch.primary_domain(accessories) or d
+            return self._build_writes(accessories, d, action, data)
+
         try:
-            accessories = await self._client.get_accessories(pairing_data)
+            writes, status = await self._client.control(pairing_data, build)
+        except _ControlError as e:
+            return DeviceControlResult(False, entity_id, action, error=str(e))
         except HomekitUnavailable as e:
             return DeviceControlResult(False, entity_id, action, error=str(e))
         except Exception as e:
@@ -260,28 +304,15 @@ class HomekitProtocol(IJarvisDeviceProtocol):
                 False, entity_id, action, error=f"Could not reach HomeKit accessory: {e}",
             )
 
-        # The device's stored domain can be wrong (e.g. the accessory was
-        # mis-categorized at discovery). Trust the actual services: re-detect when
-        # the stored domain isn't present on the paired accessory.
-        if not domain or ch.find_primary_service(accessories, domain)[1] is None:
-            domain = ch.primary_domain(accessories) or domain
-
-        try:
-            writes = self._build_writes(accessories, domain, action, data)
-        except _ControlError as e:
-            return DeviceControlResult(False, entity_id, action, error=str(e))
-
         if writes is None:
             return DeviceControlResult(
                 False, entity_id, action,
-                error=f"Unsupported action '{action}' for {domain or 'device'}",
+                error=f"Unsupported action '{action}' for {detected['domain'] or 'device'}",
             )
-
-        try:
-            await self._client.put_characteristics(pairing_data, writes)
-            return DeviceControlResult(success=True, entity_id=entity_id, action=action)
-        except Exception as e:
-            return DeviceControlResult(False, entity_id, action, error=f"Control failed: {e}")
+        refused = _refused(status)
+        if refused:
+            return DeviceControlResult(False, entity_id, action, error=f"The accessory refused the change: {refused}")
+        return DeviceControlResult(success=True, entity_id=entity_id, action=action)
 
     def _build_writes(
         self,
@@ -331,29 +362,61 @@ class HomekitProtocol(IJarvisDeviceProtocol):
         self, aid: int, cmap: dict[int, dict[str, Any]],
         iid: Any, action: str, data: dict[str, Any],
     ) -> list[tuple[int, int, Any]] | None:
+        unit = self._temp_unit()
+        mode_char = cmap.get(ch.hap_id(ch.CHAR_TARGET_HEATING_COOLING))
         if action == "set_temperature":
             raw = data.get("temperature", data.get("value", data.get("target_temperature")))
             if raw is None:
                 raise _ControlError("set_temperature requires a temperature")
+            heat = cmap.get(ch.hap_id(ch.CHAR_HEATING_THRESHOLD))
+            cool = cmap.get(ch.hap_id(ch.CHAR_COOLING_THRESHOLD))
+            in_auto = mode_char is not None and _int(mode_char.get("value")) == ch.MODE_TO_HK["auto"]
+            if in_auto and heat and cool:
+                return self._auto_band(aid, heat, cool, _number(raw), unit)
             char = cmap.get(ch.hap_id(ch.CHAR_TARGET_TEMPERATURE))
             if not char:
                 raise _ControlError("This thermostat has no settable target temperature")
-            celsius = ch.to_celsius(float(raw), self._temp_unit())
-            celsius = ch.quantize_setpoint(celsius, char)
-            return [(aid, char["iid"], celsius)]
+            return [(aid, char["iid"], self._setpoint(_number(raw), char, unit))]
         if action == "set_mode":
             mode = str(data.get("mode", data.get("value", ""))).strip().lower()
             if mode not in ch.MODE_TO_HK:
                 raise _ControlError(f"Unknown mode '{mode}' (use off/heat/cool/auto)")
-            target = iid(ch.CHAR_TARGET_HEATING_COOLING)
-            if target is None:
+            if mode_char is None or mode_char.get("iid") is None:
                 raise _ControlError("This thermostat's mode is not settable")
-            return [(aid, target, ch.MODE_TO_HK[mode])]
+            modes = ch.valid_modes(mode_char)
+            if mode not in modes:
+                raise _ControlError(f"This thermostat has no {mode} mode (it has: {', '.join(modes)})")
+            return [(aid, mode_char["iid"], ch.MODE_TO_HK[mode])]
         if action == "turn_off":
             target = iid(ch.CHAR_TARGET_HEATING_COOLING)
             if target is not None:
                 return [(aid, target, ch.MODE_TO_HK["off"])]
+        if action == "turn_on":
+            raise _ControlError("A thermostat turns on by picking a mode: heat, cool or auto")
         return None
+
+    def _setpoint(self, value: float, char: dict[str, Any], unit: str) -> float:
+        """A user setpoint (in their unit) as the °C to write, or a _ControlError when it's
+        outside what the thermostat accepts: never silently clamped to its limit."""
+        celsius = ch.to_celsius(value, unit)
+        if not ch.in_range(celsius, char):
+            lo, hi = ch.setpoint_range(char)
+            span = " to ".join(str(ch.from_celsius(v, unit)) for v in (lo, hi) if v is not None)
+            raise _ControlError(f"{value:g}°{unit} is outside what this thermostat accepts ({span}°{unit})")
+        return ch.quantize_setpoint(celsius, char)
+
+    def _auto_band(self, aid: int, heat: dict[str, Any], cool: dict[str, Any],
+                   value: float, unit: str) -> list[tuple[int, int, Any]]:
+        """In auto the thermostat heats below its heating threshold and cools above its cooling
+        threshold; one setpoint moves that band to be centered on it, keeping its width."""
+        lo_c, hi_c = heat.get("value"), cool.get("value")
+        width = (float(hi_c) - float(lo_c)) if isinstance(lo_c, (int, float)) and isinstance(hi_c, (int, float)) else 0.0
+        width = width if width > 0 else 2.0
+        center = ch.to_celsius(value, unit)
+        lo = ch.from_celsius(center - width / 2, unit) if unit.startswith("C") else value - _c_span_in_f(width) / 2
+        hi = ch.from_celsius(center + width / 2, unit) if unit.startswith("C") else value + _c_span_in_f(width) / 2
+        return [(aid, heat["iid"], self._setpoint(float(lo), heat, unit)),
+                (aid, cool["iid"], self._setpoint(float(hi), cool, unit))]
 
     def _light_writes(
         self, aid: int, cmap: dict[int, dict[str, Any]],
@@ -450,6 +513,10 @@ class HomekitProtocol(IJarvisDeviceProtocol):
         except HomekitUnavailable as e:
             return DeviceControlResult(False, entity_id, "pair_finish", error=str(e))
         except Exception as e:
+            if type(e).__name__ in ("AlreadyPairedError", "UnavailableError") and self._storage.get(f"pairing:{entity_id}"):
+                # An earlier attempt finished after the app stopped waiting: it's paired here.
+                logger.info(f"HomeKit {entity_id} was already paired with Jarvis")
+                return DeviceControlResult(success=True, entity_id=entity_id, action="pair_finish")
             logger.warning(f"HomeKit pairing failed for {entity_id}: {type(e).__name__}: {e}")
             return DeviceControlResult(False, entity_id, "pair_finish", error=_pair_error(e))
 
@@ -482,13 +549,13 @@ class HomekitProtocol(IJarvisDeviceProtocol):
             return
         try:
             await self._client.remove_pairing(pairing_data)
-            logger.info(f"HomeKit unpaired {entity_id} on removal")
-        except HomekitUnavailable as e:
-            logger.warning(f"HomeKit unpair skipped: {e}")
         except Exception as e:
-            logger.warning(f"HomeKit unpair failed for {entity_id}: {e}")
-        # Always forget our side so Jarvis is clean even if the accessory was
-        # already gone/unreachable.
+            # Keep our side: the accessory still holds this pairing (HAP allows one), so
+            # dropping it would leave it "paired elsewhere" until a factory reset. Re-adding
+            # the device picks the pairing up again.
+            logger.warning(f"HomeKit unpair failed for {entity_id}, keeping its pairing: {e}")
+            return
+        logger.info(f"HomeKit unpaired {entity_id} on removal")
         self._storage.delete(f"pairing:{entity_id}")
 
     # ------------------------------------------------------------------ #
@@ -548,15 +615,23 @@ class HomekitProtocol(IJarvisDeviceProtocol):
             hum = val(ch.CHAR_CURRENT_RELATIVE_HUMIDITY)
             if cur is not None:
                 state["current_temperature"] = ch.from_celsius(cur, unit)
-            if tgt is not None:
+            heat = val(ch.CHAR_HEATING_THRESHOLD)
+            cool = val(ch.CHAR_COOLING_THRESHOLD)
+            if _int(mode) == ch.MODE_TO_HK["auto"] and heat is not None and cool is not None:
+                # In auto the band is what counts; its middle stands in for "the" setpoint.
+                state["target_temp_low"] = ch.from_celsius(heat, unit)
+                state["target_temp_high"] = ch.from_celsius(cool, unit)
+                state["target_temperature"] = ch.from_celsius((heat + cool) / 2, unit)
+            elif tgt is not None:
                 state["target_temperature"] = ch.from_celsius(tgt, unit)
+            state["temperature_unit"] = unit
             if mode is not None:
                 state["mode"] = ch.HK_TO_MODE.get(int(mode), "off")
             if act is not None:
                 state["hvac_action"] = ch.HK_ACTION.get(int(act), "idle")
             if hum is not None:
                 state["humidity"] = round(hum)
-            state["available_modes"] = ["off", "heat", "cool", "auto"]
+            state["available_modes"] = ch.valid_modes(cmap.get(ch.hap_id(ch.CHAR_TARGET_HEATING_COOLING)))
             return state
 
         if domain == "light":

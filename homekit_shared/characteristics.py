@@ -203,17 +203,45 @@ def chars_by_type(svc: dict[str, Any]) -> dict[int, dict[str, Any]]:
     return out
 
 
+def setpoint_range(char: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """The characteristic's (min, max) in °C, either None when not advertised."""
+    if not char:
+        return None, None
+    lo, hi = char.get("minValue"), char.get("maxValue")
+    return (float(lo) if isinstance(lo, (int, float)) else None,
+            float(hi) if isinstance(hi, (int, float)) else None)
+
+
+def in_range(value: float, char: dict[str, Any] | None) -> bool:
+    """Whether a °C setpoint lies within the characteristic's range (half a step of slack for
+    the °F→°C rounding)."""
+    lo, hi = setpoint_range(char)
+    slack = float((char or {}).get("minStep") or 0.5) / 2
+    return (lo is None or value >= lo - slack) and (hi is None or value <= hi + slack)
+
+
 def quantize_setpoint(value: float, char: dict[str, Any] | None) -> float:
-    """Clamp/round a °C setpoint to the characteristic's min/max/step metadata."""
+    """Round a °C setpoint to the characteristic's step, clamped to its range: callers check
+    in_range first, so the clamp only absorbs the rounding slack."""
     if not char:
         return value
-    lo = char.get("minValue")
-    hi = char.get("maxValue")
+    lo, hi = setpoint_range(char)
     step = char.get("minStep") or 0.5
-    if isinstance(lo, (int, float)):
-        value = max(float(lo), value)
-    if isinstance(hi, (int, float)):
-        value = min(float(hi), value)
+    if lo is not None:
+        value = max(lo, value)
+    if hi is not None:
+        value = min(hi, value)
     if step:
         value = round(value / step) * step
     return round(value, 2)
+
+
+def valid_modes(char: dict[str, Any] | None) -> list[str]:
+    """The modes a thermostat's TargetHeatingCoolingState accepts (its valid-values), in
+    off/heat/cool/auto order; all four when it doesn't say."""
+    values = (char or {}).get("valid-values")
+    if isinstance(values, list) and values:
+        modes = [HK_TO_MODE[int(v)] for v in values if int(v) in HK_TO_MODE]
+        if modes:
+            return [m for m in MODE_TO_HK if m in modes]
+    return list(MODE_TO_HK)

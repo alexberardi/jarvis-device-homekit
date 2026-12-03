@@ -55,6 +55,12 @@ protocol-only and routes through the generic `control_device` path.)
   to/from your `HOMEKIT_TEMP_UNIT`.
 - Pairing data is stored encrypted on the node and keyed by device — re-pairing is
   only needed if you remove and re-add the accessory.
+- Thermostats: a temperature outside what the thermostat accepts is refused with its range
+  (not clamped). In **auto**, setting a temperature moves the heat/cool band to center on it.
+- Removing the device unpairs the accessory. If it's offline at the time, Jarvis keeps the
+  pairing (the accessory still holds it), so re-adding it later works without a reset.
+- Only accessories on your Wi-Fi/Ethernet network (or Thread, through a Thread border router)
+  are supported, not Bluetooth-only ones.
 
 ## Dependencies
 

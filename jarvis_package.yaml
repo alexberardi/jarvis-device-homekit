@@ -39,7 +39,8 @@ components:
 
 packages:
   - name: aiohomekit
-    version: ">=3.1,<4"
+    # Verified against 3.2.20 (homekit_client.py relies on its surface; it promises no API).
+    version: ">=3.2.20,<3.3"
 
 secrets:
   - key: HOMEKIT_TEMP_UNIT
