@@ -96,11 +96,15 @@ class FakeHomekitClient:
         self.writes: list[tuple[int, int, Any]] = []
         self.paired: dict | None = None
         self.removed: dict | None = None
+        self.put_status: dict = {}  # put_characteristics' refusals, (aid, iid) -> {status, description}
+        self.remove_error: Exception | None = None
 
     async def discover(self, timeout: float = 5.0) -> list[dict]:
         return self._discover
 
     async def remove_pairing(self, pairing_data: dict) -> None:
+        if self.remove_error is not None:
+            raise self.remove_error
         self.removed = pairing_data
 
     async def pair(self, hap_id: str, alias: str, code: str) -> dict:
@@ -113,9 +117,16 @@ class FakeHomekitClient:
     async def get_accessories(self, pairing_data: dict) -> list:
         return self._accessories
 
-    async def put_characteristics(self, pairing_data: dict, writes: list) -> list:
+    async def put_characteristics(self, pairing_data: dict, writes: list) -> dict:
         self.writes.extend(writes)
-        return []
+        return dict(self.put_status)
+
+    async def control(self, pairing_data: dict, build: Any) -> tuple:
+        accessories = await self.get_accessories(pairing_data)
+        writes = build(accessories)
+        if not writes:
+            return writes, {}
+        return writes, await self.put_characteristics(pairing_data, writes)
 
 
 class FakeBackend(StorageBackend):
@@ -437,3 +448,99 @@ def test_paired_here_is_not_paired_elsewhere(backend: FakeBackend) -> None:
         accessories=THERMOSTAT_ACC))
     asyncio.run(proto.discover())
     assert "error" not in asyncio.run(proto.get_state(device=_device()))
+
+
+# --------------------------------------------------------------------------- #
+# Thermostat hardening
+# --------------------------------------------------------------------------- #
+def _thermo(mode: int = 1, heat: float | None = None, cool: float | None = None,
+            valid: list[int] | None = None) -> list:
+    """A thermostat in `mode`, range 10–35 °C, optionally with auto thresholds and valid-values."""
+    extra = {"valid-values": valid} if valid is not None else {}
+    chars = [
+        _char("11", 9, 21.0),
+        _char("35", 10, 20.0, minValue=10, maxValue=35, minStep=0.5),
+        _char("33", 11, mode, **extra),
+        _char("F", 12, 0),
+    ]
+    if heat is not None:
+        chars.append(_char("12", 14, heat, minValue=0, maxValue=25, minStep=0.5))
+    if cool is not None:
+        chars.append(_char("D", 15, cool, minValue=10, maxValue=35, minStep=0.5))
+    return [{"aid": 1, "services": [{"iid": 8, "type": _uuid("4A"), "characteristics": chars}]}]
+
+
+def _control(client, backend, action, data, unit=None):
+    if unit:
+        backend.secrets["HOMEKIT_TEMP_UNIT"] = unit
+    _seed_pairing(backend)
+    return asyncio.run(HomekitProtocol(client=client).control(_device(), action, data))
+
+
+def test_out_of_range_setpoint_is_refused_not_clamped(backend: FakeBackend) -> None:
+    client = FakeHomekitClient(accessories=_thermo())
+    r = _control(client, backend, "set_temperature", {"value": "70"}, unit="C")  # 70 °C
+    assert not r.success and "outside" in r.error and "°C" in r.error
+    r = _control(client, backend, "set_temperature", {"value": 21}, unit="F")  # meant °C, got °F
+    assert not r.success and "outside" in r.error
+    assert client.writes == []
+
+
+def test_a_refused_write_is_a_failure(backend: FakeBackend) -> None:
+    client = FakeHomekitClient(accessories=_thermo())
+    client.put_status = {(1, 11): {"status": -70410, "description": "Invalid value"}}
+    r = _control(client, backend, "set_mode", {"mode": "cool"})
+    assert not r.success and "Invalid value" in r.error
+
+
+def test_spoken_temperature_text_is_parsed(backend: FakeBackend) -> None:
+    client = FakeHomekitClient(accessories=_thermo())
+    assert _control(client, backend, "set_temperature", {"value": "70 degrees"}).success
+    assert client.writes == [(1, 10, 21.0)]
+    r = _control(client, backend, "set_temperature", {"value": "warmer"})
+    assert not r.success and "number" in r.error
+
+
+def test_auto_moves_the_threshold_band(backend: FakeBackend) -> None:
+    client = FakeHomekitClient(accessories=_thermo(mode=3, heat=20.0, cool=24.0))
+    assert _control(client, backend, "set_temperature", {"value": 22}, unit="C").success
+    assert client.writes == [(1, 14, 20.0), (1, 15, 24.0)]  # centered on 22, width kept
+    state = asyncio.run(HomekitProtocol(client=client).get_state(device=_device()))
+    assert (state["target_temp_low"], state["target_temp_high"], state["target_temperature"]) == (20.0, 24.0, 22.0)
+
+
+def test_modes_follow_the_thermostats_valid_values(backend: FakeBackend) -> None:
+    client = FakeHomekitClient(accessories=_thermo(valid=[0, 1]))
+    r = _control(client, backend, "set_mode", {"mode": "auto"})
+    assert not r.success and "no auto mode" in r.error
+    state = asyncio.run(HomekitProtocol(client=client).get_state(device=_device()))
+    assert state["available_modes"] == ["off", "heat"]
+    assert state["temperature_unit"] == "F"
+
+
+def test_turn_on_a_thermostat_says_how(backend: FakeBackend) -> None:
+    r = _control(FakeHomekitClient(accessories=_thermo()), backend, "turn_on", {})
+    assert not r.success and "mode" in r.error
+
+
+def test_unpair_failure_keeps_the_pairing(backend: FakeBackend) -> None:
+    client = FakeHomekitClient()
+    client.remove_error = ConnectionError("offline")
+    _seed_pairing(backend)
+    asyncio.run(HomekitProtocol(client=client).on_removed(_device()))
+    assert backend.get("homekit_device", "pairing:bedroom") is not None
+
+
+def test_pair_retry_after_a_late_success_is_success(backend: FakeBackend) -> None:
+    class AlreadyPairedError(Exception):
+        pass
+
+    client = FakeHomekitClient(pair_error=AlreadyPairedError())
+    proto = HomekitProtocol(client=client)
+    _seed_pairing(backend)  # the earlier attempt finished after the app stopped waiting
+    hk_mod._PAIRED_ELSEWHERE.pop("AA:BB:CC", None)
+    hk_mod._PAIRED_ELSEWHERE["AA:BB:CC"] = False
+    start = asyncio.run(proto.control(_device(), "pair_start", {}))
+    sid = start.input_required.session_id
+    r = asyncio.run(proto.control(_device(), "pair_finish", {"session_id": sid, "pin": "12345678"}))
+    assert r.success

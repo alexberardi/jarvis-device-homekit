@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 
 class HomekitUnavailable(RuntimeError):
@@ -132,22 +132,55 @@ class HomekitClient:
 
     # -- control / state ---------------------------------------------------- #
 
-    async def get_accessories(self, pairing_data: dict[str, Any]) -> list[dict[str, Any]]:
+    @asynccontextmanager
+    async def _pairing(self, pairing_data: dict[str, Any]) -> AsyncIterator[Any]:
+        """A loaded pairing, its connection closed on exit: the controller's stop doesn't close
+        it, and an accessory allows only a few HAP sessions."""
         async with self._controller() as controller:
             pairing = controller.load_pairing(self._alias(pairing_data), dict(pairing_data))
+            try:
+                yield pairing
+            finally:
+                try:
+                    await pairing.close()
+                except Exception:  # pragma: no cover - best effort
+                    pass
+
+    async def get_accessories(self, pairing_data: dict[str, Any]) -> list[dict[str, Any]]:
+        async with self._pairing(pairing_data) as pairing:
             return await pairing.list_accessories_and_characteristics()
 
     async def put_characteristics(
         self, pairing_data: dict[str, Any], writes: list[tuple[int, int, Any]]
     ) -> Any:
-        async with self._controller() as controller:
-            pairing = controller.load_pairing(self._alias(pairing_data), dict(pairing_data))
+        async with self._pairing(pairing_data) as pairing:
             return await pairing.put_characteristics(writes)
+
+    async def control(
+        self, pairing_data: dict[str, Any],
+        build: Callable[[list[dict[str, Any]]], list[tuple[int, int, Any]] | None],
+    ) -> tuple[list[tuple[int, int, Any]] | None, dict[Any, Any]]:
+        """Read the accessory DB, build the writes from it and send them over ONE connection
+        (one zeroconf start and pair-verify instead of two). Returns (writes, status), status
+        being put_characteristics' map of (aid, iid) to {status, description}: non-success
+        entries mean the accessory refused that write (aiohomekit doesn't raise for it)."""
+        async with self._pairing(pairing_data) as pairing:
+            accessories = await pairing.list_accessories_and_characteristics()
+            writes = build(accessories)
+            if not writes:
+                return writes, {}
+            return writes, dict(await pairing.put_characteristics(writes) or {})
 
     async def remove_pairing(self, pairing_data: dict[str, Any]) -> None:
         """Unpair from the accessory — deletes the pairing on BOTH ends (accessory
         + controller), so the accessory becomes pairable again."""
         async with self._controller() as controller:
             alias = self._alias(pairing_data)
-            controller.load_pairing(alias, dict(pairing_data))
-            await controller.remove_pairing(alias)
+            pairing = controller.load_pairing(alias, dict(pairing_data))
+            try:
+                await controller.remove_pairing(alias)
+            finally:
+                try:
+                    await pairing.close()
+                except Exception:  # pragma: no cover - best effort
+                    pass

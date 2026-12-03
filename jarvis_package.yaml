@@ -6,7 +6,7 @@ description: >-
   (e.g. ecobee), switches/outlets, lights, and locks — with read-only sensors.
   Pairs once with the accessory's 8-digit setup code; no cloud, account, or API
   key. Routes through Jarvis's built-in device control.
-version: "0.1.2"
+version: "0.1.3"
 min_jarvis_version: "0.9.0"
 license: Apache-2.0
 
@@ -39,7 +39,8 @@ components:
 
 packages:
   - name: aiohomekit
-    version: ">=3.1,<4"
+    # Verified against 3.2.20 (homekit_client.py relies on its surface; it promises no API).
+    version: ">=3.2.20,<3.3"
 
 secrets:
   - key: HOMEKIT_TEMP_UNIT

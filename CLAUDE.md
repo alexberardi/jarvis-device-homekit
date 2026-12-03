@@ -77,8 +77,21 @@ $JDT deploy local .             # install onto the local node (or: deploy ssh pi
   button) and `pair_start` refuses. aiohomekit's pairing errors carry only the stage
   ("step bytearray(b'\x02')"), so `pair_finish` maps the exception *class* to text (`_PAIR_ERRORS`).
 - **Temps are Celsius on the wire**; `characteristics.to_celsius/from_celsius`
-  convert against the `HOMEKIT_TEMP_UNIT` secret (default F). Setpoints are
-  clamped/rounded to the characteristic's `minValue/maxValue/minStep`.
+  convert against the `HOMEKIT_TEMP_UNIT` secret (default F), and climate state reports it as
+  `temperature_unit`. A setpoint outside the characteristic's `minValue/maxValue` is refused
+  with the range (never clamped: "70" in °C would otherwise become the maximum and report
+  success); inside it, it's rounded to `minStep`. In **auto** the thermostat follows its
+  heating/cooling thresholds, so a setpoint moves that band (width kept), and state reports
+  `target_temp_low/high` with their middle as `target_temperature`.
+- **`put_characteristics` doesn't raise when the accessory refuses a write**: it returns
+  `{(aid, iid): {status, description}}`. `control()` treats any non-zero status as a failure.
+- **Close every pairing** (`HomekitClient._pairing`): the controller's stop leaves its
+  connection open, and accessories allow few HAP sessions. A control reads the DB and writes
+  over one connection (`HomekitClient.control`).
+- **Removal keeps the stored pairing when the unpair fails** (accessory offline): the
+  accessory still holds it, and dropping ours would leave it "paired elsewhere" until a reset.
+- **Thread / BLE:** only the IP transport is used. A Thread-only accessory needs a Thread
+  border router on the LAN; Bluetooth-only accessories aren't supported.
 - **Pi arch:** aiohomekit pulls `cryptography`/`orjson`/`bleak` (native/Rust).
   Wheels exist for aarch64 (Pi Zero 2 W / Pi 4); verify before prod on the node arch.
   Graceful ImportError keeps the node booting if install fails.
