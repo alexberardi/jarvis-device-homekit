@@ -13,6 +13,8 @@ HAP stack and is unit-tested by injecting a fake client.
 from __future__ import annotations
 
 import colorsys
+import asyncio
+import contextlib
 import re
 import time
 import uuid
@@ -203,6 +205,64 @@ class HomekitProtocol(IJarvisDeviceProtocol):
 
     def _temp_unit(self) -> str:
         return (self._storage.get_secret("HOMEKIT_TEMP_UNIT") or "F").strip().upper() or "F"
+
+    # ------------------------------------------------------------------ #
+    # State changes (SDK 0.32.0)
+    # ------------------------------------------------------------------ #
+    _WATCH_RETRY_SECONDS: float = 5.0
+    _WATCH_RETRY_MAX_SECONDS: float = 300.0
+    _WATCH_TICK_SECONDS: float = 60.0
+
+    def _pairings(self) -> dict[str, dict[str, Any]]:
+        """entity_id -> stored pairing data, from the records' keys (`pairing:{entity_id}`)."""
+        out: dict[str, dict[str, Any]] = {}
+        for rec in self._storage.get_all():
+            key = str(rec.get("_data_key") or "")
+            if key.startswith("pairing:"):
+                out[key[len("pairing:"):]] = {k: v for k, v in rec.items() if not k.startswith("_")}
+        return out
+
+    async def watch_states(self):
+        """Each paired accessory whose state changes, from its HAP events: a chart records the
+        change at once instead of at the next 5-minute reading. Only a change to what get_state
+        shows counts. Pairings are looked at again every minute (a new one, or one that
+        couldn't be reached, reopens the watch, with a growing delay while one stays
+        unreachable); it never ends on its own (a watcher that keeps ending marks the package
+        failing)."""
+        delay: float = self._WATCH_RETRY_SECONDS
+        seen: dict[str, dict[str, Any]] = {}
+        while True:
+            pairings = self._pairings()
+            if not pairings:
+                await asyncio.sleep(self._WATCH_TICK_SECONDS)
+                continue
+            unreachable: set[str] = set()
+            try:
+                async with contextlib.aclosing(self._client.watch(pairings, self._WATCH_TICK_SECONDS)) as events:
+                    async for entity_id, accessories in events:
+                        if not entity_id:
+                            if self._pairings().keys() != pairings.keys():
+                                break  # paired or removed since
+                            if unreachable:
+                                break
+                            delay = self._WATCH_RETRY_SECONDS
+                            continue
+                        if accessories is None:
+                            unreachable.add(entity_id)
+                            continue
+                        domain = ch.primary_domain(accessories) or ""
+                        shown = self._normalize_state(accessories, domain)
+                        if seen.get(entity_id) != shown:
+                            seen[entity_id] = shown
+                            yield entity_id
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"HomeKit watch dropped: {e}")
+                unreachable.add("")
+            if unreachable:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, self._WATCH_RETRY_MAX_SECONDS)
 
     # ------------------------------------------------------------------ #
     # Discovery

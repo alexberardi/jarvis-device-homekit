@@ -141,7 +141,8 @@ class FakeBackend(StorageBackend):
         return self.data.get((command_name, data_key))
 
     def get_all(self, command_name):
-        return [v for (c, _k), v in self.data.items() if c == command_name]
+        # As the node's backend: each record carries its key.
+        return [{**v, "_data_key": k} for (c, k), v in self.data.items() if c == command_name]
 
     def delete(self, command_name, data_key):
         return self.data.pop((command_name, data_key), None) is not None
@@ -544,3 +545,132 @@ def test_pair_retry_after_a_late_success_is_success(backend: FakeBackend) -> Non
     sid = start.input_required.session_id
     r = asyncio.run(proto.control(_device(), "pair_finish", {"session_id": sid, "pin": "12345678"}))
     assert r.success
+
+
+# --------------------------------------------------------------------------- #
+# watch_states (SDK 0.32.0)
+# --------------------------------------------------------------------------- #
+import copy  # noqa: E402
+
+from homekit_shared.homekit_client import HomekitClient  # noqa: E402
+
+
+def _switch(on: bool) -> list:
+    acc = copy.deepcopy(SWITCH_ACC)
+    acc[0]["services"][0]["characteristics"][0]["value"] = on
+    return acc
+
+
+class WatchClient(FakeHomekitClient):
+    """client.watch plays scripted batches, one per opening of the watch."""
+
+    def __init__(self, plays: list) -> None:
+        super().__init__()
+        self.plays = iter(plays)
+        self.opened: list[set] = []
+
+    async def watch(self, pairings, tick=60.0):
+        self.opened.append(set(pairings))
+        for item in next(self.plays):
+            if callable(item):
+                item()
+                continue
+            yield item
+
+
+def _watch(protocol, want: int) -> list:
+    async def run():
+        got = []
+        gen = protocol.watch_states()
+        async for entity_id in gen:
+            got.append(entity_id)
+            if len(got) == want:
+                await gen.aclose()
+        return got
+
+    return asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_watch_yields_only_a_change_get_state_shows(backend: FakeBackend) -> None:
+    _seed_pairing(backend, "lamp")
+    client = WatchClient([[
+        ("lamp", _switch(False)),
+        ("lamp", _switch(False)),  # an event that changes nothing shown
+        ("", None),
+        ("lamp", _switch(True)),
+    ]])
+    p = HomekitProtocol(client=client)
+    p._WATCH_RETRY_SECONDS = 0
+    assert _watch(p, 2) == ["lamp", "lamp"]
+    assert client.opened == [{"lamp"}]
+
+
+def test_watch_reopens_for_a_new_pairing_and_an_unreachable_one(backend: FakeBackend) -> None:
+    _seed_pairing(backend, "lamp")
+    client = WatchClient([
+        [("lamp", None), ("", None)],  # off: reopened after the delay
+        [("lamp", _switch(False)), lambda: _seed_pairing(backend, "bedroom"), ("", None)],  # a new pairing
+        [("bedroom", THERMOSTAT_ACC), ("lamp", _switch(False))],
+    ])
+    p = HomekitProtocol(client=client)
+    p._WATCH_RETRY_SECONDS = 0
+    assert _watch(p, 2) == ["lamp", "bedroom"]
+    assert client.opened == [{"lamp"}, {"lamp"}, {"lamp", "bedroom"}]
+
+
+class _FakePairing:
+    def __init__(self, accessories, fail=False):
+        self.accessories, self.fail = accessories, fail
+        self.listeners, self.subscribed, self.closed = [], None, False
+
+    async def list_accessories_and_characteristics(self):
+        if self.fail:
+            raise OSError("unreachable")
+        return copy.deepcopy(self.accessories)
+
+    async def subscribe(self, chars):
+        self.subscribed = list(chars)
+
+    def dispatcher_connect(self, cb):
+        self.listeners.append(cb)
+
+    async def close(self):
+        self.closed = True
+
+
+def test_client_watch_applies_events_and_rereads_after_a_reconnect(monkeypatch) -> None:
+    from contextlib import asynccontextmanager
+
+    lamp = copy.deepcopy(SWITCH_ACC)
+    lamp[0]["services"][0]["characteristics"][0]["perms"] = ["pr", "pw", "ev"]
+    pairings = {"lamp": _FakePairing(lamp), "gone": _FakePairing([], fail=True)}
+
+    class Controller:
+        def load_pairing(self, alias, data):
+            return pairings[data["k"]]
+
+    @asynccontextmanager
+    async def controller(self):
+        yield Controller()
+
+    monkeypatch.setattr(HomekitClient, "_controller", controller)
+
+    async def run():
+        got = []
+        gen = HomekitClient().watch({"lamp": {"k": "lamp"}, "gone": {"k": "gone"}}, tick=0.01)
+        async for key, accessories in gen:
+            value = accessories[0]["services"][0]["characteristics"][0]["value"] if accessories else None
+            got.append((key, value))
+            if len(got) == 2:
+                pairings["lamp"].listeners[0]({(1, 5): {"value": True}, (9, 9): {"value": 1}})
+            if len(got) == 4:
+                pairings["lamp"].accessories[0]["services"][0]["characteristics"][0]["value"] = "re-read"
+                pairings["lamp"].listeners[0]({})  # aiohomekit's empty event on a reconnect
+            if len(got) == 5:
+                await gen.aclose()
+        return got
+
+    got = asyncio.run(asyncio.wait_for(run(), 5))
+    assert got == [("lamp", False), ("gone", None), ("lamp", True), ("", None), ("lamp", "re-read")]
+    assert pairings["lamp"].subscribed == [(1, 5)]
+    assert pairings["lamp"].closed and pairings["gone"].closed

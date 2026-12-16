@@ -171,6 +171,50 @@ class HomekitClient:
                 return writes, {}
             return writes, dict(await pairing.put_characteristics(writes) or {})
 
+    async def watch(
+        self, pairings: dict[str, dict[str, Any]], tick: float = 60.0,
+    ) -> AsyncIterator[tuple[str, list[dict[str, Any]] | None]]:
+        """(key, accessory DB) for each pairing once connected and again after each change it
+        reports, values updated; (key, None) for one that couldn't be reached; ("", None)
+        every `tick` seconds of quiet, so the caller can look at its pairings again. One
+        controller and one connection per accessory, all closed on exit. aiohomekit
+        reconnects a dropped accessory and resubscribes itself; the DB is read again then."""
+        async with self._controller() as controller:
+            events: asyncio.Queue[tuple[str, dict[Any, Any]]] = asyncio.Queue()
+            opened: dict[str, tuple[Any, list[dict[str, Any]], dict[tuple[int, int], dict[str, Any]]]] = {}
+            try:
+                for key, data in pairings.items():
+                    pairing = controller.load_pairing(self._alias(data), dict(data))
+                    try:
+                        accessories = await pairing.list_accessories_and_characteristics()
+                        chars = _char_index(accessories)
+                        await pairing.subscribe([k for k, c in chars.items() if "ev" in (c.get("perms") or [])])
+                    except Exception:
+                        await _close(pairing)
+                        yield key, None
+                        continue
+                    pairing.dispatcher_connect(lambda ev, key=key: events.put_nowait((key, ev)))
+                    opened[key] = (pairing, accessories, chars)
+                    yield key, accessories
+                while True:
+                    try:
+                        key, ev = await asyncio.wait_for(events.get(), timeout=tick)
+                    except asyncio.TimeoutError:
+                        yield "", None
+                        continue
+                    pairing, accessories, chars = opened[key]
+                    if not ev:  # reconnected: what changed meanwhile wasn't sent
+                        accessories = await pairing.list_accessories_and_characteristics()
+                        chars = _char_index(accessories)
+                        opened[key] = (pairing, accessories, chars)
+                    for aid_iid, change in ev.items():
+                        if aid_iid in chars and isinstance(change, dict) and "value" in change:
+                            chars[aid_iid]["value"] = change["value"]
+                    yield key, accessories
+            finally:
+                for pairing, _, _ in opened.values():
+                    await _close(pairing)
+
     async def remove_pairing(self, pairing_data: dict[str, Any]) -> None:
         """Unpair from the accessory — deletes the pairing on BOTH ends (accessory
         + controller), so the accessory becomes pairable again."""
@@ -184,3 +228,20 @@ class HomekitClient:
                     await pairing.close()
                 except Exception:  # pragma: no cover - best effort
                     pass
+
+
+def _char_index(accessories: list[dict[str, Any]]) -> dict[tuple[int, int], dict[str, Any]]:
+    """(aid, iid) -> the characteristic dict inside `accessories` (updating it updates the DB)."""
+    return {
+        (acc["aid"], c["iid"]): c
+        for acc in accessories
+        for svc in acc.get("services", [])
+        for c in svc.get("characteristics", [])
+    }
+
+
+async def _close(pairing: Any) -> None:
+    try:
+        await pairing.close()
+    except Exception:  # pragma: no cover - best effort
+        pass
